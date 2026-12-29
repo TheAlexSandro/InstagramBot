@@ -1,10 +1,14 @@
 # bot.py
+import html
 import json
 import logging
 import os
+import re
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
+from typing import Any
 
 import telebot
 from dotenv import load_dotenv
@@ -15,145 +19,536 @@ from instagrapi.exceptions import (
     LoginRequired,
     PleaseWaitFewMinutes,
 )
+from playwright.sync_api import Page, sync_playwright
 from telebot.apihelper import ApiTelegramException
+from telebot.types import LinkPreviewOptions
 
 load_dotenv()
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
-SESSION = Path("session.json")
-DONE = Path("done.json")
+DATA = Path("data")
 PER_MINUTE = 10
+# tiap browser makan RAM besar, batasi yang jalan bersamaan
+BROWSERS = threading.Semaphore(2)
+# opsional: pakai browser sendiri, hanya untuk ID Telegram pemilik bot
+BROWSER_CDP = os.getenv("BROWSER_CDP", "")  # http://127.0.0.1:9222
+OWNER_ID = os.getenv("OWNER_ID", "")
 BLOCKED = (ChallengeRequired, FeedbackRequired, LoginRequired, PleaseWaitFewMinutes)
+SARAN = {
+    "ChallengeRequired": "Instagram minta verifikasi. Selesaikan di aplikasi Instagram.",
+    "FeedbackRequired": "Aksi dibatasi Instagram. Istirahatkan akun 24-48 jam.",
+    "LoginRequired": "Sesi sudah tidak berlaku. Silakan /login ulang.",
+    "PleaseWaitFewMinutes": "Terlalu banyak permintaan. Tunggu dulu sebelum mencoba lagi.",
+}
 
-bot = telebot.TeleBot(os.environ["BOT_TOKEN"])
-stop = threading.Event()
-busy = threading.Lock()
-progress = ""
+bot = telebot.TeleBot(os.environ["BOT_TOKEN"], num_threads=8)
+
+
+class User:
+    """Data dan status milik satu pengguna Telegram."""
+
+    def __init__(self, uid: int):
+        self.dir = DATA / str(uid)
+        self.session = self.dir / "session.json"
+        self.stop = threading.Event()
+        self.busy = threading.Lock()
+        self.job: dict[str, Any] | None = None  # progres proses yang sedang berjalan
+        self.last: str | None = None  # ringkasan proses terakhir
+        self.stop_msg: int | None = None  # pesan "Menghentikan proses..."
+
+
+users: dict[int, User] = {}
+users_lock = threading.Lock()
+
+
+def get_user(uid: int) -> User:
+    with users_lock:
+        return users.setdefault(uid, User(uid))
 
 
 def private(message) -> bool:
     return message.chat.type == "private"
 
 
+NO_PREVIEW = LinkPreviewOptions(is_disabled=True)
+
+
+def link(username: str) -> str:
+    """@username yang bisa diklik (dipakai dengan parse_mode HTML)."""
+    name = html.escape(username)
+    return f'<a href="https://instagram.com/{name}">@{name}</a>'
+
+
+def edit(chat_id: int, message_id: int, text: str):
+    try:
+        bot.edit_message_text(
+            text,
+            chat_id,
+            message_id,
+            parse_mode="HTML",
+            link_preview_options=NO_PREVIEW,
+        )
+    except Exception:
+        logging.warning("gagal edit pesan di %s", chat_id, exc_info=True)
+
+
+def send(chat_id: int, text: str, parse_mode: str | None = None) -> int | None:
+    """Kirim pesan tanpa menghentikan proses kalau Telegram error."""
+    try:
+        return bot.send_message(
+            chat_id, text, parse_mode=parse_mode, link_preview_options=NO_PREVIEW
+        ).message_id
+    except Exception:
+        logging.warning("gagal kirim pesan ke %s", chat_id, exc_info=True)
+        return None
+
+
+def delete(chat_id: int, message_id: int | None):
+    if message_id is None:
+        return
+    try:
+        bot.delete_message(chat_id, message_id)
+    except Exception:
+        logging.warning("gagal hapus pesan di %s", chat_id, exc_info=True)
+
+
+@contextmanager
+def loading(chat_id: int, text: str = "⏳ Memproses..."):
+    """Kirim pesan loading, lalu edit pesan itu menjadi hasilnya."""
+    message_id = None
+    try:
+        message_id = bot.send_message(chat_id, text).message_id
+    except Exception:
+        logging.warning("gagal kirim pesan ke %s", chat_id, exc_info=True)
+
+    def done(result: str, parse_mode: str | None = None):
+        if message_id is not None:
+            try:
+                bot.edit_message_text(
+                    result,
+                    chat_id,
+                    message_id,
+                    parse_mode=parse_mode,
+                    link_preview_options=NO_PREVIEW,
+                )
+                return
+            except Exception:
+                logging.warning("gagal edit pesan di %s", chat_id, exc_info=True)
+        send(chat_id, result, parse_mode)
+
+    try:
+        yield done
+    except Exception:
+        done("❌ Gagal memproses.")
+        raise
+
+
 def new_client() -> Client:
     return Client(delay_range=[1, 3])
 
 
-def process(chat_id: int, name: str, items: list, action):
-    """Jalankan action untuk tiap item, PER_MINUTE item per menit."""
-    global progress
-    total, success, failed_in_row = len(items), 0, 0
-    bot.send_message(chat_id, f"{name}: {total} akun.")
+def load_client(user: User) -> Client:
+    cl = new_client()
+    cl.load_settings(user.session)
+    return cl
 
-    for number, item in enumerate(items, 1):
-        if stop.is_set():
-            break
-        started = time.monotonic()
 
+@contextmanager
+def browser_page(cl: Client, uid: str):
+    """Tab browser yang sudah login ke akun Instagram pengguna."""
+    with BROWSERS, sync_playwright() as p:
+        if BROWSER_CDP and uid == OWNER_ID:
+            context = p.chromium.connect_over_cdp(BROWSER_CDP).contexts[0]
+            cookies = context.cookies("https://www.instagram.com")
+            active = next(
+                (c.get("value") for c in cookies if c.get("name") == "ds_user_id"), None
+            )
+            if active != str(cl.user_id):
+                raise RuntimeError("akun di browser beda dengan akun di bot")
+            page = context.new_page()
+            try:
+                page.bring_to_front()
+                yield page
+            finally:
+                page.close()
+            return
+
+        # BROWSER_PATH kosong = Chromium bawaan Playwright
+        browser = p.chromium.launch(
+            executable_path=os.getenv("BROWSER_PATH") or None,
+            headless=os.getenv("HEADLESS", "1") != "0",
+        )
         try:
-            action(item)
-            success += 1
-            failed_in_row = 0
-        except BLOCKED:
-            raise
+            context = browser.new_context(
+                locale="en-US", viewport={"width": 1280, "height": 800}
+            )
+            context.add_cookies(
+                [
+                    {
+                        "name": name,
+                        "value": value,
+                        "domain": ".instagram.com",
+                        "path": "/",
+                        "secure": True,
+                    }
+                    for name, value in (
+                        ("sessionid", cl.sessionid),
+                        ("ds_user_id", str(cl.user_id)),
+                    )
+                ]
+            )
+            yield context.new_page()
+        finally:
+            browser.close()
+
+
+# media story ada di tengah layar; yang di samping (preload) dan foto profil diabaikan
+STORY_LOADED = """() => {
+    const x = innerWidth / 2, y = innerHeight / 2;
+    const media = [...document.querySelectorAll('video, img')].filter(el => {
+        const r = el.getBoundingClientRect();
+        return r.height > 300 && r.left < x && r.right > x && r.top < y && r.bottom > y;
+    });
+    const video = media.find(el => el.tagName === 'VIDEO');
+    if (video) return video.readyState >= 3 && video.currentTime > 0.3;
+    return media.some(el => el.complete && el.naturalWidth > 0);
+}"""
+
+
+def wait_loaded(page: Page, stop: threading.Event, timeout: float = 20) -> bool:
+    """Tunggu media story tampil. False kalau waktunya habis atau dihentikan."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline and not stop.is_set():
+        try:
+            if page.evaluate(STORY_LOADED):
+                return True
         except Exception:
-            logging.exception("%s gagal", name)
-            failed_in_row += 1
-            if failed_in_row == 3:
-                bot.send_message(chat_id, f"{name}: gagal 3 kali berturut-turut.")
+            pass  # halaman sedang berpindah
+        page.wait_for_timeout(500)
+    return False
+
+
+def watch_story(
+    page: Page, username: str, story_ids: list, stop: threading.Event, on_story
+) -> bool:
+    """Putar story satu akun. False kalau story-nya tidak terbuka."""
+    seen = []
+
+    def on_response(response):
+        if "graphql" not in response.url and "seen" not in response.url:
+            return
+        try:
+            if "xdt_mark_story_reel_seen" in response.text():
+                seen.append(True)
+        except Exception:
+            pass
+
+    path = f"/stories/{username}/"
+    page.on("response", on_response)
+    try:
+        page.goto(f"https://www.instagram.com{path}", wait_until="domcontentloaded")
+        page.wait_for_timeout(3000)
+        if "/accounts/login" in page.url:
+            raise LoginRequired()
+        if "/challenge" in page.url:
+            raise ChallengeRequired()
+        if path not in page.url:
+            return False
+
+        button = page.get_by_role(
+            "button", name=re.compile("View story|Lihat cerita", re.I)
+        )
+        if button.count():
+            button.first.click()
+
+        current = 0
+        for _ in range(100):
+            if stop.is_set() or path not in page.url:
                 break
+            # alamatnya /stories/<username>/<id story>/
+            found = re.search(r"/stories/[^/]+/(\d+)", page.url)
+            if found and found.group(1) in story_ids:
+                number = story_ids.index(found.group(1)) + 1
+            else:
+                # story pertama sering belum punya id di alamat
+                number = current or 1
+            if number != current:
+                current = number
+                on_story(number, len(story_ids))
+            if not wait_loaded(page, stop) and not stop.is_set():
+                logging.warning("story %s/%s belum termuat", username, number)
+            # beri waktu tayang setelah termuat
+            page.wait_for_timeout(2000)
+            if stop.is_set() or path not in page.url:
+                break
+            page.keyboard.press("ArrowRight")
+            # tunggu alamat berubah sebelum dibaca lagi
+            page.wait_for_timeout(1000)
+        # beri waktu request seen terakhir terkirim
+        page.wait_for_timeout(3000)
+    finally:
+        page.remove_listener("response", on_response)
 
-        progress = f"{name}: {number}/{total}"
-        if number % PER_MINUTE == 0:
-            bot.send_message(chat_id, progress)
-        if number < total:
-            stop.wait(max(0, 60 / PER_MINUTE - (time.monotonic() - started)))
-
-    bot.send_message(chat_id, f"{name} selesai: {success}/{total} berhasil.")
+    if not seen and not stop.is_set():
+        raise RuntimeError(f"browser tidak mengirim seen untuk {username}")
+    return True
 
 
-def follback(cl: Client, chat_id: int):
-    done = set(json.loads(DONE.read_text())) if DONE.exists() else set()
-    bot.send_message(chat_id, "Mengambil daftar followers...")
-    followers = cl.user_followers(str(cl.user_id), use_cache=False, amount=0)
-    following = cl.user_following(str(cl.user_id), use_cache=False, amount=0)
-    targets = [pk for pk in followers if pk not in following and pk not in done]
+def duration(seconds: float) -> str:
+    minutes, seconds = divmod(int(seconds), 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours} jam {minutes} menit"
+    if minutes:
+        return f"{minutes} menit {seconds} detik"
+    return f"{seconds} detik"
+
+
+def report(job: dict) -> str:
+    total, number = job["total"], job["number"]
+    percent = number * 100 // total if total else 100
+    filled = percent // 10
+    lines = [
+        f"📊 {job['name']}",
+        f"{'█' * filled}{'░' * (10 - filled)} {percent}% ({number}/{total})",
+        f"✅ Berhasil: {job['success']}",
+        f"⏭ Dilewati: {job['skipped']}",
+        f"❌ Gagal: {job['failed']}",
+        f"⏱ Berjalan: {duration(time.monotonic() - job['start'])}",
+    ]
+    if number < total:
+        sisa = (total - number) * 60 / PER_MINUTE
+        lines.append(f"⏳ Perkiraan sisa: {duration(sisa)}")
+    if job["current"]:
+        lines.append(f"👤 Terakhir: {link(job['current'])}")
+    return "\n".join(lines)
+
+
+def process(user: User, chat_id: int, name: str, items: list, action):
+    """Jalankan action untuk tiap (pk, username), PER_MINUTE item per menit.
+
+    action mengembalikan False kalau item dilewati.
+    """
+    total, failed_in_row = len(items), 0
+    job = user.job = {
+        "name": name,
+        "total": total,
+        "number": 0,
+        "success": 0,
+        "skipped": 0,
+        "failed": 0,
+        "current": "",
+        "start": time.monotonic(),
+    }
+    if not total:
+        send(chat_id, f"{name}: tidak ada akun yang perlu diproses. 👍")
+        return
+
+    send(
+        chat_id,
+        f"▶️ {name} dimulai\n"
+        f"Target: {total} akun\n"
+        f"Kecepatan: {PER_MINUTE} akun/menit\n"
+        f"Perkiraan selesai: {duration(total * 60 / PER_MINUTE)}\n\n"
+        "/status untuk cek, /stop untuk berhenti.",
+    )
+
+    result = "selesai"
+    try:
+        for number, (pk, username) in enumerate(items, 1):
+            if user.stop.is_set():
+                result = "dihentikan"
+                break
+            started = time.monotonic()
+
+            try:
+                if action(pk) is False:
+                    job["skipped"] += 1
+                else:
+                    job["success"] += 1
+                failed_in_row = 0
+            except BLOCKED:
+                result = "diblokir Instagram"
+                raise
+            except Exception:
+                logging.exception("%s gagal untuk %s", name, username)
+                job["failed"] += 1
+                failed_in_row += 1
+
+            job["number"] = number
+            job["current"] = username
+            if failed_in_row == 3:
+                result = "dihentikan karena gagal 3 kali berturut-turut"
+                break
+            if number % PER_MINUTE == 0 and number < total:
+                send(chat_id, report(job), "HTML")
+            if number < total:
+                user.stop.wait(max(0, 60 / PER_MINUTE - (time.monotonic() - started)))
+        # /stop saat akun terakhir tetap dilaporkan "dihentikan"
+        if user.stop.is_set() and result == "selesai":
+            result = "dihentikan"
+    finally:
+        user.last = f"Proses terakhir: {result}\n{report(job)}"
+        send(chat_id, f"🏁 {name} {result}\n\n{report(job)}", "HTML")
+    return result
+
+
+def follback(user: User, cl: Client, chat_id: int):
+    # disimpan per akun Instagram, jadi ganti akun tidak tercampur
+    done_file = user.dir / f"done_{cl.user_id}.json"
+    done = set(json.loads(done_file.read_text())) if done_file.exists() else set()
+
+    with loading(
+        chat_id, "⏳ Memproses... mengambil followers dan following."
+    ) as done_msg:
+        followers = cl.user_followers(str(cl.user_id), use_cache=False, amount=0)
+        following = cl.user_following(str(cl.user_id), use_cache=False, amount=0)
+        targets = [
+            (pk, u.username)
+            for pk, u in followers.items()
+            if pk not in following and pk not in done
+        ]
+        done_msg(
+            f"Followers: {len(followers)}\n"
+            f"Following: {len(following)}\n"
+            f"Belum di-follback: {len(targets)}"
+        )
 
     def follow(pk: str):
         if not cl.user_follow(pk):
             raise RuntimeError(f"follow ditolak: {pk}")
         done.add(pk)
-        DONE.write_text(json.dumps(list(done)))
+        done_file.write_text(json.dumps(list(done)))
 
-    process(chat_id, "Follback", targets, follow)
+    process(user, chat_id, "Follback", targets, follow)
 
 
-def story(cl: Client, chat_id: int):
+def unseen_stories(cl: Client) -> list:
+    """Daftar (pk, username) yang story-nya belum dilihat."""
     tray = cl.get_reels_tray_feed().get("tray", [])
     targets = [
-        str(t["user"]["pk"])
+        (str(t["user"]["pk"]), t["user"].get("username", "?"))
         for t in tray
         if t.get("user") and t.get("latest_reel_media", 0) > (t.get("seen") or 0)
     ]
-
-    def view(pk: str):
-        stories = cl.user_stories(pk)
-        if not stories:
-            return
-
-        now = int(time.time())
-        reels = {
-            f"{s.id}_{pk}": [f"{int(s.taken_at.timestamp())}_{now}"] for s in stories
-        }
-        data = {
-            "container_module": "feed_timeline",
-            "live_vods_skipped": {},
-            "nuxes_skipped": {},
-            "nuxes": {},
-            "reels": reels,
-            "live_vods": {},
-            "reel_media_skipped": {},
-        }
-        result = cl.private_request(
-            "/v2/media/seen/?reel=1&live_vod=0", cl.with_default_data(data)
-        )
-        logging.info("seen %s: %s", pk, result)
-        cl.private_request(
-            "/v2/media/seen/?reel=1&live_vod=0", cl.with_default_data(data)
-        )
-        status = cl.last_json.get("status")
-        logging.info("seen %s: %s", pk, status)
-        if status != "ok":
-            raise RuntimeError(f"story tidak tercatat: {pk}")
-
-    process(chat_id, "Story", targets, view)
+    logging.info("tray: %s akun, %s belum dilihat", len(tray), len(targets))
+    return targets
 
 
-def run_job(job, chat_id: int):
-    global progress
+def story(user: User, cl: Client, chat_id: int):
+    with loading(chat_id, "⏳ Memproses... mengambil daftar story.") as done_msg:
+        targets = unseen_stories(cl)
+        done_msg(f"Ditemukan {len(targets)} akun dengan story baru.")
+
+    if not targets:
+        return
+
+    prep_id = send(chat_id, "👀 Menyiapkan browser...")
+    status_id = None  # dikirim setelah "Lihat story dimulai", lalu terus diedit
+
+    def show(text: str):
+        nonlocal prep_id, status_id
+        delete(chat_id, prep_id)
+        prep_id = None
+        if status_id is None:
+            status_id = send(chat_id, text, "HTML")
+        else:
+            edit(chat_id, status_id, text)
+
+    processed = set()
+    with browser_page(cl, user.dir.name) as page:
+        # Instagram hanya memberi sebagian daftar, jadi ambil ulang (maks 10 kali)
+        for _ in range(10):
+            usernames = dict(targets)
+
+            def view(pk: str):
+                username = usernames[pk]
+                stories = sorted(cl.user_stories(pk), key=lambda x: x.taken_at)
+                if not stories:
+                    return False
+
+                job = user.job
+                account = f"\nAkun {job['number'] + 1}/{job['total']}" if job else ""
+
+                def on_story(number: int, total: int):
+                    show(
+                        f"👀 Melihat story {link(username)}\n"
+                        f"Story {number}/{total}{account}"
+                    )
+
+                show(
+                    f"⏳ Membuka story {link(username)}\n"
+                    f"{len(stories)} story{account}"
+                )
+                ids = [str(x.pk) for x in stories]
+                return watch_story(page, username, ids, user.stop, on_story)
+
+            result = process(user, chat_id, "Lihat story", targets, view)
+            processed.update(usernames)
+            if result != "selesai" or user.stop.wait(10):
+                break
+            targets = [t for t in unseen_stories(cl) if t[0] not in processed]
+            if not targets:
+                break
+            send(chat_id, f"Masih ada {len(targets)} akun lagi, lanjut...")
+            # pesan status baru muncul di bawah "dimulai" berikutnya
+            delete(chat_id, status_id)
+            status_id = None
+
+    if user.stop.is_set():
+        show("⏹ Berhenti melihat story.")
+        return
+    show("🏁 Selesai melihat story.")
+
+    # "ok" hanya berarti request diterima, jadi cek ulang daftar story
+    with loading(chat_id, "⏳ Memproses... mengecek hasil di Instagram.") as done_msg:
+        time.sleep(10)
+        unseen = [
+            t["user"].get("username", "?")
+            for t in cl.get_reels_tray_feed().get("tray", [])
+            if t.get("user")
+            and str(t["user"]["pk"]) in processed
+            and t.get("latest_reel_media", 0) > (t.get("seen") or 0)
+        ]
+        if unseen:
+            names = ", ".join(link(n) for n in unseen[:20])
+            done_msg(
+                f"⚠️ {len(unseen)} akun masih belum tercatat dilihat:\n{names}",
+                "HTML",
+            )
+        else:
+            done_msg(
+                "✅ Tidak ada akun yang diproses yang masih tercatat belum dilihat."
+            )
+
+
+def run_job(job_func, user: User, chat_id: int):
     try:
-        cl = new_client()
-        cl.load_settings(SESSION)
-        job(cl, chat_id)
+        job_func(user, load_client(user), chat_id)
     except BLOCKED as e:
-        bot.send_message(chat_id, f"Berhenti: {type(e).__name__}. Cek Instagram.")
+        kind = type(e).__name__
+        send(chat_id, f"⚠️ Berhenti: {kind}\n{SARAN.get(kind, 'Cek Instagram.')}")
     except Exception as e:
         logging.exception("job")
-        bot.send_message(chat_id, f"Berhenti karena error: {type(e).__name__}")
+        send(chat_id, f"⚠️ Berhenti karena error: {type(e).__name__}")
     finally:
-        progress = ""
-        busy.release()
+        # dihapus setelah pesan "... dihentikan" terkirim
+        delete(chat_id, user.stop_msg)
+        user.stop_msg = None
+        user.job = None
+        user.busy.release()
 
 
-def launch(message, job):
-    if not SESSION.exists():
+def launch(message, job_func):
+    user = get_user(message.from_user.id)
+    if not user.session.exists():
         bot.reply_to(message, "Belum login. Pakai /login.")
-    elif not busy.acquire(blocking=False):
+    elif not user.busy.acquire(blocking=False):
         bot.reply_to(message, "Masih ada proses berjalan. Cek /status atau /stop.")
     else:
-        stop.clear()
+        user.stop.clear()
         threading.Thread(
-            target=run_job, args=(job, message.chat.id), daemon=True
+            target=run_job, args=(job_func, user, message.chat.id), daemon=True
         ).start()
 
 
@@ -161,14 +556,47 @@ def launch(message, job):
 def start_command(message):
     bot.reply_to(
         message,
-        "Perintah:\n"
-        "/login - kirim sessionid\n"
-        "/follback - follow back semua\n"
-        "/story - lihat semua story\n"
+        f"Halo {message.from_user.first_name}! 👋\n\n"
+        "/login - masuk pakai sessionid\n"
+        "/akun - info akun Instagram\n"
+        "/follback - follow back semua followers\n"
+        "/story - lihat semua story baru\n"
         "/status - cek progres\n"
         "/stop - hentikan proses\n"
-        "/logout - hapus sesi",
+        "/logout - hapus sesi\n\n"
+        f"Kecepatan proses: {PER_MINUTE} akun/menit.\n"
+        "⚠️ Otomatisasi melanggar aturan Instagram, akun bisa dibatasi "
+        "atau diblokir.\n",
     )
+
+
+@bot.message_handler(commands=["akun"], func=private)
+def account_command(message):
+    user = get_user(message.from_user.id)
+    if not user.session.exists():
+        bot.reply_to(message, "Belum login. Pakai /login.")
+        return
+    if not user.busy.acquire(blocking=False):
+        bot.reply_to(message, "Masih ada proses berjalan. Cek /status.")
+        return
+    try:
+        with loading(message.chat.id) as done:
+            try:
+                cl = load_client(user)
+                info = cl.user_info_v1(str(cl.user_id))
+                done(
+                    f"👤 {link(info.username or '')}\n"
+                    f"Nama: {html.escape(info.full_name or '-')}\n"
+                    f"Followers: {info.follower_count}\n"
+                    f"Following: {info.following_count}\n"
+                    f"Postingan: {info.media_count}",
+                    "HTML",
+                )
+            except Exception as e:
+                kind = type(e).__name__
+                done(f"Gagal ambil info: {kind}\n{SARAN.get(kind, '')}")
+    finally:
+        user.busy.release()
 
 
 @bot.message_handler(commands=["follback"], func=private)
@@ -183,15 +611,27 @@ def story_command(message):
 
 @bot.message_handler(commands=["status"], func=private)
 def status_command(message):
-    bot.reply_to(
-        message, progress or ("Menyiapkan..." if busy.locked() else "Tidak ada proses.")
-    )
+    user = get_user(message.from_user.id)
+    job = user.job
+    if job:
+        text = report(job)
+    elif user.busy.locked():
+        text = "Menyiapkan..."
+    else:
+        text = user.last or "Tidak ada proses."
+    bot.reply_to(message, text, parse_mode="HTML", link_preview_options=NO_PREVIEW)
 
 
 @bot.message_handler(commands=["stop"], func=private)
 def stop_command(message):
-    stop.set()
-    bot.reply_to(message, "Menghentikan proses.")
+    user = get_user(message.from_user.id)
+    if not user.busy.locked():
+        bot.reply_to(message, "Tidak ada proses yang berjalan.")
+        return
+    if not user.stop.is_set():
+        # kirim dulu dan simpan ID-nya, baru hentikan
+        user.stop_msg = send(message.chat.id, "⏹ Menghentikan proses...")
+        user.stop.set()
 
 
 @bot.message_handler(commands=["login"], func=private)
@@ -211,25 +651,33 @@ def do_login(message):
         bot.send_message(message.chat.id, "Login dibatalkan.")
         return
 
-    stop.set()
-    cl = new_client()
-    try:
-        cl.login_by_sessionid(text)
-    except Exception as e:
-        logging.warning("login gagal: %s", type(e).__name__)
-        bot.send_message(message.chat.id, f"Login gagal: {type(e).__name__}")
-        return
+    user = get_user(message.from_user.id)
+    user.stop.set()
+    with loading(message.chat.id, "⏳ Sedang login...") as done:
+        cl = new_client()
+        try:
+            cl.login_by_sessionid(text)
+        except Exception as e:
+            kind = type(e).__name__
+            logging.warning("login gagal: %s", kind)
+            done(f"Login gagal: {kind}\n{SARAN.get(kind, '')}")
+            return
 
-    cl.dump_settings(SESSION)
-    SESSION.chmod(0o600)
-    bot.send_message(message.chat.id, "Login berhasil.")
+        user.dir.mkdir(parents=True, exist_ok=True)
+        cl.dump_settings(user.session)
+        user.session.chmod(0o600)
+        done(
+            f"✅ Login berhasil sebagai {link(cl.username or '')}.\nCek /akun.", "HTML"
+        )
 
 
 @bot.message_handler(commands=["logout"], func=private)
 def logout_command(message):
-    stop.set()
-    SESSION.unlink(missing_ok=True)
+    user = get_user(message.from_user.id)
+    user.stop.set()
+    user.session.unlink(missing_ok=True)
     bot.reply_to(message, "Sesi dihapus.")
 
 
+DATA.mkdir(mode=0o700, exist_ok=True)
 bot.infinity_polling()
