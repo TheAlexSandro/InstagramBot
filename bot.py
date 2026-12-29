@@ -21,7 +21,7 @@ from instagrapi.exceptions import (
 )
 from playwright.sync_api import Page, sync_playwright
 from telebot.apihelper import ApiTelegramException
-from telebot.types import LinkPreviewOptions
+from telebot.types import LinkPreviewOptions, ReplyParameters
 
 load_dotenv()
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
@@ -55,6 +55,7 @@ class User:
         self.job: dict[str, Any] | None = None  # progres proses yang sedang berjalan
         self.last: str | None = None  # ringkasan proses terakhir
         self.stop_msg: int | None = None  # pesan "Menghentikan proses..."
+        self.status_id: int | None = None  # pesan "Melihat story"
 
 
 users: dict[int, User] = {}
@@ -79,7 +80,34 @@ def link(username: str) -> str:
     return f'<a href="https://instagram.com/{name}">@{name}</a>'
 
 
-def edit(chat_id: int, message_id: int, text: str):
+def send(
+    chat_id: int,
+    text: str,
+    parse_mode: str | None = None,
+    reply_to: int | None = None,
+) -> int | None:
+    """Kirim pesan tanpa menghentikan proses kalau Telegram error."""
+    # allow_sending_without_reply: tetap terkirim walau pesan yang di-reply sudah hilang
+    reply = (
+        ReplyParameters(reply_to, allow_sending_without_reply=True)
+        if reply_to
+        else None
+    )
+    try:
+        return bot.send_message(
+            chat_id,
+            text,
+            parse_mode=parse_mode,
+            reply_parameters=reply,
+            link_preview_options=NO_PREVIEW,
+        ).message_id
+    except Exception:
+        logging.warning("gagal kirim pesan ke %s", chat_id, exc_info=True)
+        return None
+
+
+def edit(chat_id: int, message_id: int, text: str) -> int | None:
+    """Edit pesan. Kalau pesannya hilang, kirim baru. Kembalikan ID yang dipakai."""
     try:
         bot.edit_message_text(
             text,
@@ -88,19 +116,19 @@ def edit(chat_id: int, message_id: int, text: str):
             parse_mode="HTML",
             link_preview_options=NO_PREVIEW,
         )
+    except ApiTelegramException as e:
+        error = e.description.lower()
+        if "message is not modified" in error:
+            return message_id
+        if any(
+            x in error
+            for x in ("message to edit not found", "can't be edited", "message_id_invalid")
+        ):
+            return send(chat_id, text, "HTML")
+        logging.warning("gagal edit pesan di %s: %s", chat_id, error)
     except Exception:
         logging.warning("gagal edit pesan di %s", chat_id, exc_info=True)
-
-
-def send(chat_id: int, text: str, parse_mode: str | None = None) -> int | None:
-    """Kirim pesan tanpa menghentikan proses kalau Telegram error."""
-    try:
-        return bot.send_message(
-            chat_id, text, parse_mode=parse_mode, link_preview_options=NO_PREVIEW
-        ).message_id
-    except Exception:
-        logging.warning("gagal kirim pesan ke %s", chat_id, exc_info=True)
-        return None
+    return message_id
 
 
 def delete(chat_id: int, message_id: int | None):
@@ -381,7 +409,7 @@ def process(user: User, chat_id: int, name: str, items: list, action):
                 result = "dihentikan karena gagal 3 kali berturut-turut"
                 break
             if number % PER_MINUTE == 0 and number < total:
-                send(chat_id, report(job), "HTML")
+                send(chat_id, report(job), "HTML", reply_to=user.status_id)
             if number < total:
                 user.stop.wait(max(0, 60 / PER_MINUTE - (time.monotonic() - started)))
         # /stop saat akun terakhir tetap dilaporkan "dihentikan"
@@ -389,7 +417,12 @@ def process(user: User, chat_id: int, name: str, items: list, action):
             result = "dihentikan"
     finally:
         user.last = f"Proses terakhir: {result}\n{report(job)}"
-        send(chat_id, f"🏁 {name} {result}\n\n{report(job)}", "HTML")
+        send(
+            chat_id,
+            f"🏁 {name} {result}\n\n{report(job)}",
+            "HTML",
+            reply_to=user.status_id,
+        )
     return result
 
 
@@ -444,16 +477,16 @@ def story(user: User, cl: Client, chat_id: int):
         return
 
     prep_id = send(chat_id, "👀 Menyiapkan browser...")
-    status_id = None  # dikirim setelah "Lihat story dimulai", lalu terus diedit
+    user.status_id = None  # dikirim setelah "Lihat story dimulai", lalu terus diedit
 
     def show(text: str):
-        nonlocal prep_id, status_id
+        nonlocal prep_id
         delete(chat_id, prep_id)
         prep_id = None
-        if status_id is None:
-            status_id = send(chat_id, text, "HTML")
+        if user.status_id is None:
+            user.status_id = send(chat_id, text, "HTML")
         else:
-            edit(chat_id, status_id, text)
+            user.status_id = edit(chat_id, user.status_id, text)
 
     processed = set()
     with browser_page(cl, user.dir.name) as page:
@@ -492,8 +525,8 @@ def story(user: User, cl: Client, chat_id: int):
                 break
             send(chat_id, f"Masih ada {len(targets)} akun lagi, lanjut...")
             # pesan status baru muncul di bawah "dimulai" berikutnya
-            delete(chat_id, status_id)
-            status_id = None
+            delete(chat_id, user.status_id)
+            user.status_id = None
 
     if user.stop.is_set():
         show("⏹ Berhenti melihat story.")
@@ -535,6 +568,7 @@ def run_job(job_func, user: User, chat_id: int):
         # dihapus setelah pesan "... dihentikan" terkirim
         delete(chat_id, user.stop_msg)
         user.stop_msg = None
+        user.status_id = None
         user.job = None
         user.busy.release()
 
