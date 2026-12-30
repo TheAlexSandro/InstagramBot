@@ -6,9 +6,10 @@ import os
 import re
 import threading
 import time
+import unicodedata
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import telebot
 from dotenv import load_dotenv
@@ -18,6 +19,7 @@ from instagrapi.exceptions import (
     FeedbackRequired,
     LoginRequired,
     PleaseWaitFewMinutes,
+    UnknownError,
 )
 from playwright.sync_api import Page, sync_playwright
 from telebot.apihelper import ApiTelegramException
@@ -28,6 +30,7 @@ logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(mess
 
 DATA = Path("data")
 PER_MINUTE = 10
+RECENT = 50  # jumlah followers terbaru yang dicek /follbaru
 # tiap browser makan RAM besar, batasi yang jalan bersamaan
 BROWSERS = threading.Semaphore(2)
 # opsional: pakai browser sendiri, hanya untuk ID Telegram pemilik bot
@@ -122,7 +125,11 @@ def edit(chat_id: int, message_id: int, text: str) -> int | None:
             return message_id
         if any(
             x in error
-            for x in ("message to edit not found", "can't be edited", "message_id_invalid")
+            for x in (
+                "message to edit not found",
+                "can't be edited",
+                "message_id_invalid",
+            )
         ):
             return send(chat_id, text, "HTML")
         logging.warning("gagal edit pesan di %s: %s", chat_id, error)
@@ -426,34 +433,162 @@ def process(user: User, chat_id: int, name: str, items: list, action):
     return result
 
 
-def follback(user: User, cl: Client, chat_id: int):
+def show_status(user: User, chat_id: int, text: str):
+    """Kirim pesan status, lalu edit pesan yang sama pada panggilan berikutnya."""
+    if user.status_id is None:
+        user.status_id = send(chat_id, text, "HTML")
+    else:
+        user.status_id = edit(chat_id, user.status_id, text)
+
+
+def pending_requests(cl: Client, ids: list) -> set:
+    """ID yang sudah di-follow atau permintaan follow-nya masih menunggu."""
+    found = set()
+    try:
+        for i in range(0, len(ids), 100):
+            # baca respons mentah: model instagrapi gagal kalau ada field yang tidak dikirim
+            result = cast(
+                dict[str, Any],
+                cl.private_request(
+                    "friendships/show_many/",
+                    data={"user_ids": ",".join(ids[i : i + 100]), "_uuid": cl.uuid},
+                    with_signature=False,
+                ),
+            )
+            for pk, status in result.get("friendship_statuses", {}).items():
+                if status.get("following") or status.get("outgoing_request"):
+                    found.add(str(pk))
+    except BLOCKED:
+        raise
+    except Exception:
+        # kalau gagal, tiap akun tetap dicek saat di-follow
+        logging.warning("gagal cek status follow", exc_info=True)
+    logging.info("cek status: %s akun, %s sudah diikuti/diminta", len(ids), len(found))
+    return found
+
+
+# akun dengan kata ini di nama/username tidak di-follback
+EXCLUDE_WORDS = ("lrp",)
+# nama file foto profil bawaan Instagram (tanpa foto)
+DEFAULT_AVATAR = "44884218_345707102882519_2446069589734326272"
+
+
+def excluded(u) -> bool:
+    """True kalau akun berisi kata terlarang atau tidak punya foto profil."""
+    # NFKC: huruf bergaya seperti 𝐋𝐑𝐏 ikut terbaca sebagai lrp
+    names = unicodedata.normalize("NFKC", f"{u.username} {u.full_name}").lower()
+    if any(word in names for word in EXCLUDE_WORDS):
+        return True
+    return bool(u.has_anonymous_profile_picture) or (
+        DEFAULT_AVATAR in str(u.profile_pic_url or "")
+    )
+
+
+def follback(user: User, cl: Client, chat_id: int, recent: bool = False):
     # disimpan per akun Instagram, jadi ganti akun tidak tercampur
     done_file = user.dir / f"done_{cl.user_id}.json"
     done = set(json.loads(done_file.read_text())) if done_file.exists() else set()
 
-    with loading(
-        chat_id, "⏳ Memproses... mengambil followers dan following."
-    ) as done_msg:
-        followers = cl.user_followers(str(cl.user_id), use_cache=False, amount=0)
-        following = cl.user_following(str(cl.user_id), use_cache=False, amount=0)
+    # akun yang ditahan dialog peringatan Instagram, tidak dicoba lagi
+    held_file = user.dir / f"held_{cl.user_id}.json"
+    held = set(json.loads(held_file.read_text())) if held_file.exists() else set()
+    held_names = []
+    held_in_row = 0
+
+    first = (
+        f"⏳ Mengambil {RECENT} followers terbaru..."
+        if recent
+        else "⏳ [1/3] Mengambil followers..."
+    )
+    with loading(chat_id, first) as done_msg:
+        if recent:
+            latest = cl.user_followers_v1(
+                str(cl.user_id), amount=RECENT, order="date_followed_latest"
+            )
+            followers = {u.pk: u for u in latest}
+            following = {}  # tidak diambil, cukup dicek lewat pending_requests
+        else:
+            followers = cl.user_followers(str(cl.user_id), use_cache=False, amount=0)
+            done_msg(f"✅ Followers: {len(followers)}\n⏳ [2/3] Mengambil following...")
+            following = cl.user_following(str(cl.user_id), use_cache=False, amount=0)
+            done_msg(
+                f"✅ Followers: {len(followers)}\n"
+                f"✅ Following: {len(following)}\n"
+                "⏳ [3/3] Menyaring akun..."
+            )
         targets = [
-            (pk, u.username)
+            (pk, u.username or pk)
             for pk, u in followers.items()
-            if pk not in following and pk not in done
+            if pk not in following and pk not in done and pk not in held
         ]
+        skipped_ids = {pk for pk, _ in targets if excluded(followers[pk])}
+        targets = [t for t in targets if t[0] not in skipped_ids]
+        pending = pending_requests(cl, [pk for pk, _ in targets])
+        targets = [t for t in targets if t[0] not in pending]
         done_msg(
-            f"Followers: {len(followers)}\n"
-            f"Following: {len(following)}\n"
+            f"Followers dicek: {len(followers)}\n"
+            + ("" if recent else f"Following: {len(following)}\n")
+            + f"Sudah diminta/diikuti: {len(pending)}\n"
+            f"Dikecualikan (lrp/tanpa foto): {len(skipped_ids)}\n"
             f"Belum di-follback: {len(targets)}"
         )
 
+    usernames = dict(targets)
+    user.status_id = None  # dikirim setelah "Follback dimulai"
+
     def follow(pk: str):
-        if not cl.user_follow(pk):
-            raise RuntimeError(f"follow ditolak: {pk}")
+        job = user.job
+        account = f"Akun {job['number'] + 1}/{job['total']}" if job else ""
+        name = link(usernames[pk])
+        show_status(user, chat_id, f"⏳ Mem-follow {name}\n{account}")
+        nonlocal held_in_row
+        try:
+            followed = cl.user_follow(pk)
+        except UnknownError as e:
+            if "growth_friction_dialog" not in str(e):
+                raise
+            held.add(pk)
+            held_file.write_text(json.dumps(list(held)))
+            held_names.append(usernames[pk])
+            held_in_row += 1
+            if held_in_row >= 3:
+                # beruntun: anggap akun dibatasi, hentikan proses
+                raise FeedbackRequired("growth_friction_dialog")
+            show_status(user, chat_id, f"⚠️ Ditahan Instagram {name}\n{account}")
+            return False
+        held_in_row = 0
+        if not followed:
+            # False juga berarti sudah di-follow atau permintaannya masih menunggu
+            status = cl.user_friendship_v1(pk)
+            if not status or not (status.following or status.outgoing_request):
+                raise RuntimeError(f"follow ditolak: {pk}")
         done.add(pk)
         done_file.write_text(json.dumps(list(done)))
+        result = "✅ Berhasil follow" if followed else "⏭ Dilewati"
+        show_status(user, chat_id, f"{result} {name}\n{account}")
+        return followed  # False = dihitung "Dilewati"
 
-    process(user, chat_id, "Follback", targets, follow)
+    try:
+        result = process(user, chat_id, "Follback", targets, follow)
+        if targets:
+            show_status(
+                user,
+                chat_id,
+                f"🏁 Follback {result}\nJika ada yang belum di follback, silahkan jalankan ulang perintah /follbaru.",
+            )
+    finally:
+        if held_names:
+            names = "\n".join(link(n) for n in held_names[:20])
+            send(
+                chat_id,
+                f"⚠️ {len(held_names)} akun ditahan Instagram. "
+                f"Cek manual di aplikasi:\n{names}",
+                "HTML",
+            )
+
+
+def follback_new(user: User, cl: Client, chat_id: int):
+    follback(user, cl, chat_id, recent=True)
 
 
 def unseen_stories(cl: Client) -> list:
@@ -483,10 +618,7 @@ def story(user: User, cl: Client, chat_id: int):
         nonlocal prep_id
         delete(chat_id, prep_id)
         prep_id = None
-        if user.status_id is None:
-            user.status_id = send(chat_id, text, "HTML")
-        else:
-            user.status_id = edit(chat_id, user.status_id, text)
+        show_status(user, chat_id, text)
 
     processed = set()
     with browser_page(cl, user.dir.name) as page:
@@ -594,6 +726,7 @@ def start_command(message):
         "/login - masuk pakai sessionid\n"
         "/akun - info akun Instagram\n"
         "/follback - follow back semua followers\n"
+        "/follbaru - follow back followers terbaru saja\n"
         "/story - lihat semua story baru\n"
         "/status - cek progres\n"
         "/stop - hentikan proses\n"
@@ -636,6 +769,11 @@ def account_command(message):
 @bot.message_handler(commands=["follback"], func=private)
 def follback_command(message):
     launch(message, follback)
+
+
+@bot.message_handler(commands=["follbaru"], func=private)
+def follback_new_command(message):
+    launch(message, follback_new)
 
 
 @bot.message_handler(commands=["story"], func=private)
